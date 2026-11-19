@@ -1,0 +1,22 @@
+
+services:
+  db:
+    image: postgres:17-alpine
+    container_name: zero-anomalie-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: zero_anomalie_db
+      POSTGRES_USER: zero_anomalie_user
+      POSTGRES_PASSWORD: ZeroAnomalie_Local_2026
+    ports:
+      - "55433:5432"
+    volumes:
+      - zero-anomalie-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zero_anomalie_user -d zero_anomalie_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  zero-anomalie-postgres-data:
