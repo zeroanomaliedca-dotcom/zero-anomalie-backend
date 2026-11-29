@@ -1,32 +1,45 @@
 
+import base64
+import json
+import os
+import re
+import mimetypes
+import urllib.request
+import urllib.error
+
 from datetime import timezone
-from email.message import EmailMessage
-from email.utils import formatdate, parseaddr
+from email.utils import parseaddr
 from pathlib import Path
 from zoneinfo import ZoneInfo
-import mimetypes
-import re
-import smtplib
-import ssl
 
 from flask import current_app
+
 from app.extensions import db
 from app.models import Category, Sector, User
 
 
 _EMAIL_RE = re.compile(
-    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9]"
-    r"(?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
 )
+
 MAX_RECIPIENTS = 20
+MAX_ATTACHMENTS = 10
+
+DEFAULT_APPS_SCRIPT_URL = (
+    "https://script.google.com/macros/s/"
+    "AKfycbwlZTlwDvy3tEhr_S_9TjuQbWJL_koyKX_2dMiPLk88pTUCXbrvdsm_DoRz10NxfFZp/exec"
+)
 
 
 def _format_datetime(value):
     if value is None:
         return "Non renseignée"
+
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
+
     return value.astimezone(
         ZoneInfo("Africa/Casablanca")
     ).strftime("%d/%m/%Y à %H:%M:%S")
@@ -34,20 +47,36 @@ def _format_datetime(value):
 
 def _validated_recipients(recipients):
     if not isinstance(recipients, list) or not recipients:
-        raise ValueError("Veuillez saisir au moins une adresse e-mail.")
+        raise ValueError(
+            "Veuillez saisir au moins une adresse e-mail."
+        )
 
     if len(recipients) > MAX_RECIPIENTS:
-        raise ValueError(f"Maximum {MAX_RECIPIENTS} destinataires autorisés.")
+        raise ValueError(
+            f"Maximum {MAX_RECIPIENTS} destinataires autorisés."
+        )
 
     cleaned = []
+
     for item in recipients:
         if not isinstance(item, str):
             raise ValueError("Une adresse e-mail est invalide.")
+
         address = item.strip()
         parsed = parseaddr(address)[1]
-        if not parsed or parsed != address or not _EMAIL_RE.fullmatch(address):
-            raise ValueError(f"Adresse e-mail invalide : {address or 'vide'}.")
-        if address.lower() not in {value.lower() for value in cleaned}:
+
+        if (
+            not parsed
+            or parsed != address
+            or not _EMAIL_RE.fullmatch(address)
+        ):
+            raise ValueError(
+                f"Adresse e-mail invalide : {address or 'vide'}."
+            )
+
+        if address.lower() not in {
+            value.lower() for value in cleaned
+        }:
             cleaned.append(address)
 
     return cleaned
@@ -56,53 +85,124 @@ def _validated_recipients(recipients):
 def _safe_attachment_path(upload_folder, relative_path):
     root = Path(upload_folder).resolve()
     candidate = (root / relative_path).resolve()
+
     try:
         candidate.relative_to(root)
     except ValueError:
         current_app.logger.warning(
-            "Pièce jointe ignorée : chemin hors du dossier uploads (%s)",
-            relative_path,
+            "Photo ignorée : chemin hors du dossier uploads."
         )
         return None
+
     return candidate if candidate.is_file() else None
 
 
+def _send_with_apps_script(payload):
+    script_url = (
+        current_app.config.get("APPS_SCRIPT_URL")
+        or os.environ.get("APPS_SCRIPT_URL")
+        or DEFAULT_APPS_SCRIPT_URL
+    )
+
+    api_token = (
+        current_app.config.get("APPS_SCRIPT_API_TOKEN")
+        or os.environ.get("APPS_SCRIPT_API_TOKEN")
+    )
+
+    if not api_token:
+        raise RuntimeError(
+            "Le secret APPS_SCRIPT_API_TOKEN est absent du serveur."
+        )
+
+    payload["token"] = api_token
+
+    request_data = json.dumps(
+        payload,
+        ensure_ascii=False
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        script_url,
+        data=request_data,
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+
+    with urllib.request.urlopen(req, timeout=45) as response:
+        response_text = response.read().decode("utf-8")
+
+    try:
+        result = json.loads(response_text)
+    except json.JSONDecodeError:
+        raise RuntimeError(
+            "Réponse invalide reçue de Google Apps Script."
+        )
+
+    if not isinstance(result, dict) or not result.get("success"):
+        error_message = (
+            result.get("message", "Erreur inconnue")
+            if isinstance(result, dict)
+            else "Réponse invalide du service e-mail."
+        )
+        raise RuntimeError(error_message)
+
+    return result
+
+
 def send_manual_anomaly_email(anomaly, recipients):
-    """Envoie manuellement les détails d'une anomalie."""
+    """
+    Envoi manuel d'une anomalie aux adresses saisies
+    dans l'application, via Google Apps Script.
+    """
+
     try:
         to_recipients = _validated_recipients(recipients)
-
-        mail_username = current_app.config.get("MAIL_USERNAME")
-        mail_password = current_app.config.get("MAIL_PASSWORD")
-        sender = current_app.config.get("MAIL_DEFAULT_SENDER") or mail_username
-
-        if not mail_username or not mail_password or not sender:
-            return False, "Configuration e-mail incomplète sur le serveur."
 
         sector = db.session.get(Sector, anomaly.sector_id)
         category = db.session.get(Category, anomaly.category_id)
         technician = db.session.get(User, anomaly.technician_id)
 
-        sector_name = sector.name if sector else "Non renseigné"
-        category_name = category.name if category else "Non renseignée"
-        technician_name = technician.full_name if technician else "Non renseigné"
+        sector_name = (
+            sector.name if sector else "Non renseigné"
+        )
+        category_name = (
+            category.name if category else "Non renseignée"
+        )
+        technician_name = (
+            technician.full_name
+            if technician
+            else "Non renseigné"
+        )
 
-        latitude = str(anomaly.latitude) if anomaly.latitude is not None else "Non renseignée"
-        longitude = str(anomaly.longitude) if anomaly.longitude is not None else "Non renseignée"
+        latitude = (
+            str(anomaly.latitude)
+            if anomaly.latitude is not None
+            else "Non renseignée"
+        )
+
+        longitude = (
+            str(anomaly.longitude)
+            if anomaly.longitude is not None
+            else "Non renseignée"
+        )
 
         maps_url = None
-        if anomaly.latitude is not None and anomaly.longitude is not None:
+
+        if (
+            anomaly.latitude is not None
+            and anomaly.longitude is not None
+        ):
             maps_url = (
-                f"https://www.google.com/maps?q={anomaly.latitude},{anomaly.longitude}"
+                "https://www.google.com/maps?q="
+                f"{anomaly.latitude},{anomaly.longitude}"
             )
 
-        message = EmailMessage()
-        message["Subject"] = (
+        subject = (
             f"[ZÉRO ANOMALIE] {anomaly.reference} - {sector_name}"
         )
-        message["From"] = sender
-        message["To"] = ", ".join(to_recipients)
-        message["Date"] = formatdate(localtime=True)
 
         body = f"""Bonjour,
 
@@ -130,72 +230,93 @@ Les photos initiales disponibles sont jointes à ce message.
 Cordialement,
 Application ZÉRO ANOMALIE
 """
-        message.set_content(body)
 
+        attachments = []
         upload_folder = current_app.config["UPLOAD_FOLDER"]
-        attached_count = 0
 
         for photo in anomaly.photos:
             if photo.photo_type != "AVANT":
                 continue
 
-            path = _safe_attachment_path(upload_folder, photo.file_path)
+            path = _safe_attachment_path(
+                upload_folder,
+                photo.file_path,
+            )
+
             if not path:
                 current_app.logger.warning(
-                    "Photo initiale introuvable ou ignorée pour %s : %s",
+                    "Photo initiale ignorée pour %s : %s",
                     anomaly.reference,
                     photo.file_path,
                 )
                 continue
 
-            content_type, _ = mimetypes.guess_type(path.name)
-            if not content_type:
-                content_type = "application/octet-stream"
+            if len(attachments) >= MAX_ATTACHMENTS:
+                current_app.logger.warning(
+                    "Limite de %s pièces jointes atteinte pour %s.",
+                    MAX_ATTACHMENTS,
+                    anomaly.reference,
+                )
+                break
 
-            maintype, subtype = content_type.split("/", 1)
+            mime_type, _ = mimetypes.guess_type(path.name)
+
+            if not mime_type:
+                mime_type = "application/octet-stream"
 
             with path.open("rb") as file_handle:
-                message.add_attachment(
-                    file_handle.read(),
-                    maintype=maintype,
-                    subtype=subtype,
-                    filename=path.name,
-                )
+                encoded_file = base64.b64encode(
+                    file_handle.read()
+                ).decode("ascii")
 
-            attached_count += 1
+            attachments.append({
+                "filename": path.name,
+                "mimeType": mime_type,
+                "base64": encoded_file,
+            })
 
-        mail_server = current_app.config.get("MAIL_SERVER", "smtp.gmail.com")
-        mail_port = int(current_app.config.get("MAIL_PORT", 587))
-        use_tls = current_app.config.get("MAIL_USE_TLS", True)
+        payload = {
+            "recipients": to_recipients,
+            "subject": subject,
+            "body": body,
+            "attachments": attachments,
+        }
 
-        with smtplib.SMTP(mail_server, mail_port, timeout=30) as smtp:
-            if use_tls:
-                smtp.starttls(context=ssl.create_default_context())
-            smtp.login(mail_username, mail_password)
-            smtp.send_message(
-                message,
-                from_addr=sender,
-                to_addrs=to_recipients,
-            )
+        result = _send_with_apps_script(payload)
 
         current_app.logger.info(
             "E-mail manuel envoyé pour %s à %s (%s photo(s)).",
             anomaly.reference,
             ", ".join(to_recipients),
-            attached_count,
+            len(attachments),
         )
 
-        return True, f"E-mail envoyé à {len(to_recipients)} destinataire(s)."
+        return (
+            True,
+            f"E-mail envoyé à {len(to_recipients)} destinataire(s).",
+        )
 
     except ValueError as error:
         return False, str(error)
+
+    except urllib.error.HTTPError as error:
+        current_app.logger.error(
+            "Erreur HTTP Apps Script : %s",
+            error.code,
+        )
+        return (
+            False,
+            "Le service Google Apps Script a refusé la requête.",
+        )
 
     except Exception:
         current_app.logger.exception(
             "Échec de l'envoi manuel pour l'anomalie %s.",
             getattr(anomaly, "reference", "inconnue"),
         )
+
         return (
             False,
-            "Échec de l'envoi. Vérifiez la configuration e-mail et les journaux du serveur.",
+            "Échec de l'envoi. Vérifiez le secret Apps Script "
+            "et les journaux du serveur.",
         )

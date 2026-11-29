@@ -22,7 +22,6 @@ from app.services.anomaly_service import (
 
 from app.services.anomaly_query_service import get_anomalies_for_user
 from app.services.treatment_service import update_anomaly_status
-from app.services.email_service import send_declaration_notification
 from app.services.manual_email_service import send_manual_anomaly_email
 
 
@@ -99,24 +98,17 @@ def create_declaration():
             photos=request.files.getlist("photos"),
         )
 
-        # Un échec d'e-mail ne doit jamais annuler la déclaration.
-        email_sent, email_message = send_declaration_notification(anomaly)
+        # Aucun e-mail automatique lors de la déclaration.
 
         current_app.logger.info(
-            "Notification déclaration %s : %s - %s",
+            "Anomalie %s enregistrée.",
             getattr(anomaly, "reference", anomaly.id),
-            email_sent,
-            email_message,
         )
 
         return jsonify({
             "status": "success",
             "message": "Anomalie déclarée avec succès.",
             "anomaly": anomaly.to_dict(),
-            "email_notification": {
-                "sent": email_sent,
-                "message": email_message,
-            },
         }), 201
 
     except (ValueError, TypeError):
@@ -331,7 +323,10 @@ def send_anomaly_email(anomaly_id):
     if anomaly.status != "EN_COURS_DE_TRAITEMENT":
         return jsonify({
             "status": "error",
-            "message": "L'envoi manuel est disponible uniquement pour une anomalie en cours de traitement."
+            "message": (
+                "L'envoi manuel est disponible uniquement "
+                "pour une anomalie en cours de traitement."
+            )
         }), 400
 
     data = request.get_json(silent=True) or {}

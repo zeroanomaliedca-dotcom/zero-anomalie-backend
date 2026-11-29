@@ -132,7 +132,8 @@ def create_anomaly(
     location_address=None,
     photos=None,
 ):
-    """Enregistre une anomalie et ses photos initiales.
+    """
+    Enregistre une anomalie et ses photos initiales.
 
     technician_id conserve son nom pour assurer la compatibilité
     avec les appels existants. Il représente désormais l'utilisateur
@@ -186,7 +187,7 @@ def create_anomaly(
 
     latitude, longitude = validate_coordinates(
         latitude,
-        longitude
+        longitude,
     )
 
     validated_photos = [
@@ -255,6 +256,9 @@ def create_anomaly(
             )
         )
 
+        # Aucun e-mail automatique à la déclaration.
+        # L'envoi reste disponible uniquement via l'action manuelle.
+
         db.session.commit()
 
         return anomaly
@@ -268,7 +272,7 @@ def create_anomaly(
             except OSError:
                 current_app.logger.exception(
                     "Impossible de supprimer le fichier %s",
-                    file_path
+                    file_path,
                 )
 
         raise
