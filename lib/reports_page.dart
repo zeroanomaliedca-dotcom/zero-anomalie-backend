@@ -1,11 +1,15 @@
 
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:public_file_saver/public_file_saver.dart';
 
 import 'services/api_service.dart';
 
 const Color _primaryColor = Color(0xFF087E8B);
 const Color _navyColor = Color(0xFF102A43);
+
+const String _powerPointMimeType =
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation';
 
 class ReportsPage extends StatefulWidget {
   const ReportsPage({super.key});
@@ -94,9 +98,7 @@ class _ReportsPageState extends State<ReportsPage> {
       initialDate: isStart ? startDate : endDate,
       firstDate: DateTime(2020),
       lastDate: DateTime.now(),
-      helpText: isStart
-          ? 'Date de début'
-          : 'Date de fin',
+      helpText: isStart ? 'Date de début' : 'Date de fin',
       cancelText: 'Annuler',
       confirmText: 'Valider',
     );
@@ -190,11 +192,29 @@ class _ReportsPageState extends State<ReportsPage> {
 
       if (!mounted) return;
 
-      final message = result['message'] ??
-          'Le rapport a été généré et envoyé.';
+      final dynamic rawBytes = result['bytes'];
+      final String filename =
+          (result['filename'] ?? 'rapport_zero_anomalie.pptx').toString();
 
-      final recipient = result['recipient'] ?? '';
-      final count = result['anomalies_count'] ?? 0;
+      if (rawBytes == null) {
+        throw Exception('Le fichier PowerPoint reçu est vide.');
+      }
+
+      final savedFile = await PublicFileSaver().save(
+        bytes: rawBytes,
+        fileName: filename,
+        mimeType: _powerPointMimeType,
+      );
+
+      if (!mounted) return;
+
+      if (savedFile == null || !savedFile.isSuccess) {
+        showMessage(
+          'L’enregistrement du rapport a échoué.',
+          isError: true,
+        );
+        return;
+      }
 
       showDialog(
         context: context,
@@ -204,11 +224,11 @@ class _ReportsPageState extends State<ReportsPage> {
             color: Colors.green,
             size: 48,
           ),
-          title: const Text('Rapport envoyé'),
+          title: const Text('Téléchargement réussi'),
           content: Text(
-            '$message\n\n'
-            'Nombre d’anomalies : $count\n'
-            'Destinataire : $recipient',
+            'Le rapport PowerPoint a été enregistré avec succès.\n\n'
+            'Fichier : ${savedFile.fileName}\n\n'
+            'Emplacement : Téléchargements',
           ),
           actions: [
             FilledButton(
@@ -437,7 +457,7 @@ class _ReportsPageState extends State<ReportsPage> {
                         child: const Row(
                           children: [
                             Icon(
-                              Icons.picture_as_pdf_outlined,
+                              Icons.description_outlined,
                               color: Colors.white,
                               size: 37,
                             ),
@@ -457,7 +477,7 @@ class _ReportsPageState extends State<ReportsPage> {
                                   ),
                                   SizedBox(height: 5),
                                   Text(
-                                    'Le PowerPoint sera envoyé automatiquement par e-mail.',
+                                    'Le rapport PowerPoint sera enregistré dans le dossier Téléchargements de votre téléphone.',
                                     style: TextStyle(
                                       color: Colors.white70,
                                       fontSize: 12,
@@ -546,14 +566,23 @@ class _ReportsPageState extends State<ReportsPage> {
                                   ),
                                 )
                               : const Icon(
-                                  Icons.send_outlined,
+                                  Icons.download_outlined,
                                 ),
                           label: Text(
                             isGenerating
-                                ? 'Génération et envoi en cours...'
-                                : 'GÉNÉRER ET ENVOYER LE RAPPORT',
+                                ? 'Génération du rapport en cours...'
+                                : 'TÉLÉCHARGER LE RAPPORT',
                             textAlign: TextAlign.center,
                           ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      SizedBox(
+                        height: 50,
+                        child: OutlinedButton.icon(
+                          onPressed: null,
+                          icon: const Icon(Icons.email_outlined),
+                          label: const Text('ENVOYER PAR E-MAIL'),
                         ),
                       ),
                       const SizedBox(height: 20),

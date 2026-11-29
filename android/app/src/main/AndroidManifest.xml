@@ -1,18 +1,18 @@
-
+﻿
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Autorisations de géolocalisation -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
-    <!-- Autorisation pour les communications réseau -->
+    <!-- Autorisation pour les communications rÃ©seau -->
     <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:label="ZÉRO ANOMALIE"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
-
+        android:icon="@mipmap/ic_launcher"
+    >
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -41,7 +41,7 @@
 
     </application>
 
-    <!-- Configuration de visibilité des applications -->
+    <!-- Configuration de visibilitÃ© des applications -->
     <queries>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />

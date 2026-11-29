@@ -8,11 +8,19 @@ import 'package:image_picker/image_picker.dart';
 
 class ApiService {
   static const String baseUrl = 'https://zero-anomalie-backend-production.up.railway.app';
-
   static const FlutterSecureStorage _storage =
       FlutterSecureStorage();
 
   static const String _tokenKey = 'zero_anomalie_access_token';
+
+  // Cache mémoire des photos : évite les téléchargements répétés.
+  // Limité à 80 photos pour maîtriser l'utilisation de la mémoire.
+  static final Map<int, Future<Uint8List>> _photoCache = {};
+  static const int _maxCachedPhotos = 80;
+
+  static void _clearPhotoCache() {
+    _photoCache.clear();
+  }
 
   // =====================================================
   // GESTION DES ERREURS ET DES REPONSES
@@ -96,6 +104,10 @@ class ApiService {
           throw Exception('Le serveur n’a pas retourné de token.');
         }
 
+        // Une nouvelle session ne doit jamais réutiliser les photos
+        // téléchargées pendant une session précédente.
+        _clearPhotoCache();
+
         await _storage.write(
           key: _tokenKey,
           value: token.toString(),
@@ -117,6 +129,7 @@ class ApiService {
   }
 
   static Future<void> logout() async {
+    _clearPhotoCache();
     await _storage.delete(key: _tokenKey);
   }
 
@@ -171,15 +184,58 @@ class ApiService {
   }
 
   // =====================================================
-  // ANOMALIES
+  // CHALLENGE TECHNICIEN
   // =====================================================
 
-  static Future<List<Map<String, dynamic>>> getAnomalies() async {
+  static Future<List<Map<String, dynamic>>> getTechnicianChallenge() async {
     final headers = await _authHeaders();
 
     final response = await http
         .get(
-          Uri.parse('$baseUrl/api/anomalies'),
+          Uri.parse('$baseUrl/api/dashboard/challenge'),
+          headers: headers,
+        )
+        .timeout(const Duration(seconds: 20));
+
+    final data = _decodeResponse(response);
+
+    if (response.statusCode == 200) {
+      final challenge = data['challenge'];
+
+      if (challenge is List) {
+        return challenge
+            .whereType<Map<String, dynamic>>()
+            .toList();
+      }
+
+      throw Exception('Classement des techniciens invalide.');
+    }
+
+    await _checkUnauthorized(response.statusCode);
+    throw Exception(_errorMessage(data));
+  }
+
+  // =====================================================
+  // ANOMALIES
+  // =====================================================
+
+  static Future<List<Map<String, dynamic>>> getAnomalies({
+    String? reference,
+  }) async {
+    final headers = await _authHeaders();
+
+    final query = <String, String>{};
+    if (reference != null && reference.trim().isNotEmpty) {
+      query['reference'] = reference.trim();
+    }
+
+    final uri = Uri.parse('$baseUrl/api/anomalies').replace(
+      queryParameters: query.isEmpty ? null : query,
+    );
+
+    final response = await http
+        .get(
+          uri,
           headers: headers,
         )
         .timeout(const Duration(seconds: 20));
@@ -199,6 +255,30 @@ class ApiService {
     }
 
     await _checkUnauthorized(response.statusCode);
+    throw Exception(_errorMessage(data));
+  }
+
+  // =====================================================
+  // SUPPRESSION D'UNE ANOMALIE - ADMIN UNIQUEMENT
+  // =====================================================
+
+  static Future<void> deleteAnomaly(int anomalyId) async {
+    final headers = await _authHeaders();
+
+    final response = await http
+        .delete(
+          Uri.parse('$baseUrl/api/anomalies/$anomalyId'),
+          headers: headers,
+        )
+        .timeout(const Duration(seconds: 30));
+
+    if (response.statusCode == 200) {
+      return;
+    }
+
+    await _checkUnauthorized(response.statusCode);
+
+    final data = _decodeResponse(response);
     throw Exception(_errorMessage(data));
   }
 
@@ -400,23 +480,50 @@ class ApiService {
 
   static Future<Uint8List> getAnomalyPhoto(
     int photoId,
-  ) async {
-    final headers = await _authHeaders();
-
-    final response = await http
-        .get(
-          Uri.parse('$baseUrl/api/anomaly-photos/$photoId'),
-          headers: headers,
-        )
-        .timeout(const Duration(seconds: 30));
-
-    if (response.statusCode == 200) {
-      return response.bodyBytes;
+  ) {
+    // Si la photo est déjà en cours de téléchargement ou en cache,
+    // on réutilise exactement la même Future.
+    final cachedFuture = _photoCache.remove(photoId);
+    if (cachedFuture != null) {
+      // Réinsérer la clé en fin de Map pour appliquer une éviction LRU simple.
+      _photoCache[photoId] = cachedFuture;
+      return cachedFuture;
     }
 
-    await _checkUnauthorized(response.statusCode);
+    final photoFuture = _downloadAnomalyPhoto(photoId);
+    _photoCache[photoId] = photoFuture;
 
-    throw Exception('Impossible de récupérer la photo.');
+    // Limiter le cache aux 80 dernières photos demandées.
+    while (_photoCache.length > _maxCachedPhotos) {
+      _photoCache.remove(_photoCache.keys.first);
+    }
+
+    return photoFuture;
+  }
+
+  static Future<Uint8List> _downloadAnomalyPhoto(int photoId) async {
+    try {
+      final headers = await _authHeaders();
+
+      final response = await http
+          .get(
+            Uri.parse('$baseUrl/api/anomaly-photos/$photoId'),
+            headers: headers,
+          )
+          .timeout(const Duration(seconds: 30));
+
+      if (response.statusCode == 200) {
+        return Uint8List.fromList(response.bodyBytes);
+      }
+
+      await _checkUnauthorized(response.statusCode);
+      throw Exception('Impossible de récupérer la photo.');
+    } catch (_) {
+      // Ne pas conserver une erreur dans le cache : un nouvel essai
+      // sera possible lors du prochain affichage de cette photo.
+      _photoCache.remove(photoId);
+      rethrow;
+    }
   }
 
   // =====================================================
@@ -503,6 +610,39 @@ class ApiService {
   }
 
   // =====================================================
+  // ENVOI MANUEL D'UN E-MAIL POUR UNE ANOMALIE
+  // =====================================================
+
+  static Future<String> sendManualAnomalyEmail({
+    required int anomalyId,
+    required List<String> recipients,
+  }) async {
+    final headers = await _authHeaders();
+
+    final response = await http
+        .post(
+          Uri.parse('$baseUrl/api/anomalies/$anomalyId/email'),
+          headers: {
+            ...headers,
+            'Content-Type': 'application/json',
+          },
+          body: jsonEncode({
+            'recipients': recipients,
+          }),
+        )
+        .timeout(const Duration(seconds: 60));
+
+    final data = _decodeResponse(response);
+
+    if (response.statusCode == 200) {
+      return (data['message'] ?? 'E-mail envoyé.').toString();
+    }
+
+    await _checkUnauthorized(response.statusCode);
+    throw Exception(_errorMessage(data));
+  }
+
+  // =====================================================
   // RAPPORTS POWERPOINT
   // =====================================================
 
@@ -526,6 +666,10 @@ class ApiService {
     throw Exception(_errorMessage(data));
   }
 
+  // =====================================================
+  // GENERATION ET RECUPERATION DU FICHIER POWERPOINT
+  // =====================================================
+
   static Future<Map<String, dynamic>> generatePowerPointReport({
     required String startDate,
     required String endDate,
@@ -540,6 +684,7 @@ class ApiService {
           headers: {
             ...headers,
             'Content-Type': 'application/json',
+            'Accept': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
           },
           body: jsonEncode({
             'start_date': startDate,
@@ -550,14 +695,37 @@ class ApiService {
         )
         .timeout(const Duration(seconds: 180));
 
-    final data = _decodeResponse(response);
-
     if (response.statusCode == 200) {
-      return data;
+      if (response.bodyBytes.isEmpty) {
+        throw Exception('Le fichier PowerPoint reçu est vide.');
+      }
+
+      String filename =
+          'rapport_zero_anomalie_${startDate.replaceAll('-', '')}_${endDate.replaceAll('-', '')}.pptx';
+
+      final contentDisposition =
+          response.headers['content-disposition'];
+
+      if (contentDisposition != null) {
+        final match = RegExp(
+          r'filename="?([^";]+)"?',
+          caseSensitive: false,
+        ).firstMatch(contentDisposition);
+
+        if (match != null && match.group(1) != null) {
+          filename = match.group(1)!;
+        }
+      }
+
+      return {
+        'bytes': response.bodyBytes,
+        'filename': filename,
+      };
     }
 
     await _checkUnauthorized(response.statusCode);
+
+    final data = _decodeResponse(response);
     throw Exception(_errorMessage(data));
   }
-
 }

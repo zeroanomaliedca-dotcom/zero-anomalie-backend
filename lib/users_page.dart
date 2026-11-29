@@ -8,7 +8,12 @@ const Color _usersPrimary = Color(0xFF087E8B);
 const Color _usersNavy = Color(0xFF102A43);
 
 class UsersPage extends StatefulWidget {
-  const UsersPage({super.key});
+  final bool canCreateUsers;
+
+  const UsersPage({
+    super.key,
+    this.canCreateUsers = true,
+  });
 
   @override
   State<UsersPage> createState() => _UsersPageState();
@@ -246,13 +251,15 @@ class _UsersPageState extends State<UsersPage> {
           ),
         ],
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => openUserForm(),
-        backgroundColor: _usersPrimary,
-        foregroundColor: Colors.white,
-        icon: const Icon(Icons.person_add_alt_1),
-        label: const Text('Créer un compte'),
-      ),
+      floatingActionButton: widget.canCreateUsers
+          ? FloatingActionButton.extended(
+              onPressed: () => openUserForm(),
+              backgroundColor: _usersPrimary,
+              foregroundColor: Colors.white,
+              icon: const Icon(Icons.person_add_alt_1),
+              label: const Text('Créer un compte'),
+            )
+          : null,
       body: SafeArea(
         child: loading
             ? const Center(child: CircularProgressIndicator())
@@ -303,6 +310,10 @@ class _UsersPageState extends State<UsersPage> {
                             DropdownMenuItem(
                               value: 'TOUS',
                               child: Text('Tous les rôles'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'CHEF_SERVICE',
+                              child: Text('Chef de service'),
                             ),
                             DropdownMenuItem(
                               value: 'CHEF_SECTEUR',
@@ -421,11 +432,13 @@ class _UsersPageState extends State<UsersPage> {
         ? (user['sectors'] as List).join(', ')
         : '—';
 
-    final subtitle = role == 'CHEF_SECTEUR'
-        ? 'Chef de secteur'
-        : role == 'TECHNICIEN'
-            ? 'Technicien'
-            : 'Administrateur';
+    final subtitle = role == 'CHEF_SERVICE'
+        ? 'Chef de service'
+        : role == 'CHEF_SECTEUR'
+            ? 'Chef de secteur'
+            : role == 'TECHNICIEN'
+                ? 'Technicien'
+                : 'Administrateur';
 
     return Card(
       color: Colors.white,
@@ -723,7 +736,7 @@ class _UserFormDialogState extends State<_UserFormDialog> {
       return;
     }
 
-    if (role == 'TECHNICIEN') {
+    if (role == 'TECHNICIEN' || role == 'CHEF_SERVICE') {
       selectedSectorIds.clear();
     }
 
@@ -773,7 +786,7 @@ class _UserFormDialogState extends State<_UserFormDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final isTechnician = role == 'TECHNICIEN';
+    final isTechnician = role == 'TECHNICIEN' || role == 'CHEF_SERVICE';
 
     return AlertDialog(
       title: Text(
@@ -827,6 +840,10 @@ class _UserFormDialogState extends State<_UserFormDialog> {
                       child: Text('Technicien'),
                     ),
                     DropdownMenuItem(
+                      value: 'CHEF_SERVICE',
+                      child: Text('Chef de service'),
+                    ),
+                    DropdownMenuItem(
                       value: 'CHEF_SECTEUR',
                       child: Text('Chef de secteur'),
                     ),
@@ -836,7 +853,7 @@ class _UserFormDialogState extends State<_UserFormDialog> {
                       setState(() {
                         role = value;
 
-                        if (role == 'TECHNICIEN') {
+                        if (role == 'TECHNICIEN' || role == 'CHEF_SERVICE') {
                           selectedSectorIds.clear();
                         }
                       });
@@ -861,12 +878,14 @@ class _UserFormDialogState extends State<_UserFormDialog> {
                   ),
                   const SizedBox(height: 12),
                 ] else
-                  const Align(
+                  Align(
                     alignment: Alignment.centerLeft,
                     child: Text(
-                      'Le technicien n’a pas d’affectation fixe : '
-                      'ses interventions déterminent le secteur.',
-                      style: TextStyle(
+                      role == 'CHEF_SERVICE'
+                          ? 'Le chef de service a accès à tous les secteurs.'
+                          : 'Le technicien n’a pas d’affectation fixe : '
+                              'ses interventions déterminent le secteur.',
+                      style: const TextStyle(
                         color: Colors.blueGrey,
                         fontSize: 12,
                       ),

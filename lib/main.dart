@@ -8,6 +8,7 @@ import 'package:intl/intl.dart';
 import 'services/api_service.dart';
 import 'reports_page.dart';
 import 'users_page.dart';
+import 'challenge_page.dart';
 void main() {
   runApp(const ZeroAnomalieApp());
 }
@@ -49,6 +50,7 @@ class AnomalyRecord {
   final String technician;
   final List<XFile> photos;
   final List<int> photoIds;
+  final List<String> photoTypes;
   String status;
 
   AnomalyRecord({
@@ -62,6 +64,7 @@ class AnomalyRecord {
     required this.technician,
     required this.photos,
     this.photoIds = const <int>[],
+    this.photoTypes = const <String>[],
     this.status = 'En attente',
   });
 }
@@ -152,7 +155,7 @@ class _LoginPageState extends State<LoginPage> {
         throw Exception('Ce compte est désactivé. Contactez l’administrateur.');
       }
 
-      if (!['ADMIN', 'CHEF_SECTEUR', 'TECHNICIEN'].contains(role)) {
+      if (!['ADMIN', 'CHEF_SERVICE', 'CHEF_SECTEUR', 'TECHNICIEN'].contains(role)) {
         throw Exception('Rôle utilisateur non reconnu par l’application.');
       }
 
@@ -164,7 +167,7 @@ class _LoginPageState extends State<LoginPage> {
           builder: (_) => DashboardPage(
             technician: fullName,
             role: role,
-            isAdmin: role == 'ADMIN',
+            isAdmin: role == 'ADMIN' || role == 'CHEF_SERVICE',
           ),
         ),
       );
@@ -378,15 +381,54 @@ class _DashboardPageState extends State<DashboardPage> {
   List<AnomalyRecord> anomalies = [];
   bool isLoading = true;
   String? loadError;
+  bool isDashboardLoading = true;
+  String? dashboardLoadError;
+  Map<String, dynamic> dashboardStats = {};
   String? selectedStatusFilter;
+  final TextEditingController referenceSearchController =
+      TextEditingController();
+
+  @override
+  void dispose() {
+    referenceSearchController.dispose();
+    super.dispose();
+  }
 
   @override
   void initState() {
     super.initState();
     loadAnomalies();
+    loadDashboard();
   }
 
-  Future<void> loadAnomalies() async {
+  Future<void> loadDashboard() async {
+    if (!mounted) return;
+    setState(() {
+      isDashboardLoading = true;
+      dashboardLoadError = null;
+    });
+
+    try {
+      final data = await ApiService.getDashboard();
+      if (!mounted) return;
+      setState(() {
+        dashboardStats = data;
+        isDashboardLoading = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        dashboardLoadError = error.toString().replaceFirst('Exception: ', '');
+        isDashboardLoading = false;
+      });
+    }
+  }
+
+  Future<void> refreshDashboard() async {
+    await Future.wait<void>([loadDashboard(), loadAnomalies()]);
+  }
+
+  Future<void> loadAnomalies({String? reference}) async {
     if (!mounted) return;
     setState(() {
       isLoading = true;
@@ -394,7 +436,9 @@ class _DashboardPageState extends State<DashboardPage> {
     });
 
     try {
-      final data = await ApiService.getAnomalies();
+      final data = await ApiService.getAnomalies(
+        reference: widget.role == 'CHEF_SECTEUR' ? reference : null,
+      );
       final loaded = data.map((item) {
         final rawStatus = (item['status'] ?? 'EN_ATTENTE').toString();
         final status = switch (rawStatus) {
@@ -426,6 +470,10 @@ class _DashboardPageState extends State<DashboardPage> {
                 ? 'Technicien #${item['technician_id']}'
                 : 'Technicien');
 
+        final photoItems = ((item['photos'] as List?) ?? [])
+            .whereType<Map>()
+            .toList();
+
         return AnomalyRecord(
           id: int.tryParse((item['id'] ?? '').toString()) ?? 0,
           category: categoryName.toString(),
@@ -436,10 +484,12 @@ class _DashboardPageState extends State<DashboardPage> {
           createdAt: createdAt,
           technician: technicianName.toString(),
           photos: <XFile>[],
-          photoIds: ((item['photos'] as List?) ?? [])
-              .whereType<Map>()
-              .map((photo) => int.tryParse(photo['id'].toString()))
+          photoIds: photoItems
+              .map((photo) => int.tryParse(photo['id']?.toString() ?? ''))
               .whereType<int>()
+              .toList(),
+          photoTypes: photoItems
+              .map((photo) => (photo['photo_type'] ?? 'AVANT').toString().toUpperCase())
               .toList(),
           status: status,
         );
@@ -512,7 +562,7 @@ class _DashboardPageState extends State<DashboardPage> {
     );
 
     if (result != null && mounted) {
-      await loadAnomalies();
+      await refreshDashboard();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -527,27 +577,28 @@ class _DashboardPageState extends State<DashboardPage> {
   @override
   Widget build(BuildContext context) {
     final canExport =
-        widget.role == 'ADMIN' || widget.role == 'CHEF_SECTEUR';
+        widget.role == 'ADMIN' || widget.role == 'CHEF_SERVICE' || widget.role == 'CHEF_SECTEUR';
 
     final pages = <Widget>[
       dashboardContent(),
       AnomaliesPage(
         anomalies: visibleAnomalies,
-        isAdmin: widget.isAdmin,
+        isAdmin: widget.role == 'ADMIN',
         role: widget.role,
-        onUpdated: loadAnomalies,
+        referenceSearchController: referenceSearchController,
+        onSearch: (reference) => loadAnomalies(reference: reference),
+        onUpdated: refreshDashboard,
         isLoading: isLoading,
         loadError: loadError,
-        onRefresh: loadAnomalies,
+        onRefresh: () => loadAnomalies(
+          reference: widget.role == 'CHEF_SECTEUR'
+              ? referenceSearchController.text
+              : null,
+        ),
         statusFilter: selectedStatusFilter,
         onClearFilter: () => setState(() => selectedStatusFilter = null),
       ),
-      const PlaceholderPage(
-        title: 'Carte des anomalies',
-        icon: Icons.map_outlined,
-        description:
-            'La carte GPS sera connectée aux anomalies enregistrées sur le serveur.',
-      ),
+      const ChallengePage(),
     ];
 
     if (canExport) {
@@ -555,7 +606,9 @@ class _DashboardPageState extends State<DashboardPage> {
     }
 
     if (widget.role == 'ADMIN') {
-      pages.add(const UsersPage());
+      pages.add(UsersPage(
+        canCreateUsers: widget.role == 'ADMIN',
+      ));
     }
 
     pages.add(
@@ -577,8 +630,9 @@ class _DashboardPageState extends State<DashboardPage> {
         label: 'Anomalies',
       ),
       const NavigationDestination(
-        icon: Icon(Icons.map_outlined),
-        label: 'Carte',
+        icon: Icon(Icons.emoji_events_outlined),
+        selectedIcon: Icon(Icons.emoji_events),
+        label: 'Challenge',
       ),
     ];
 
@@ -618,7 +672,13 @@ class _DashboardPageState extends State<DashboardPage> {
             selectedIndex = index;
             if (index == 1) selectedStatusFilter = null;
           });
-          if (index == 1) loadAnomalies();
+          if (index == 1) {
+            loadAnomalies(
+              reference: widget.role == 'CHEF_SECTEUR'
+                  ? referenceSearchController.text
+                  : null,
+            );
+          }
         },
         backgroundColor: Colors.white,
         indicatorColor: const Color(0xFFD9F0F1),
@@ -628,34 +688,60 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   Widget dashboardContent() {
-    final pending = anomalies.where((item) => item.status == 'En attente').length;
-    final inProgress = anomalies.where((item) => item.status == 'En cours').length;
-    final treated = anomalies.where((item) => item.status == 'Traitée').length;
-    final total = anomalies.length;
-    final treatmentRate = total == 0 ? 0.0 : (treated / total) * 100;
+    final byStatus = dashboardStats['by_status'] is Map
+        ? Map<String, dynamic>.from(dashboardStats['by_status'] as Map)
+        : <String, dynamic>{};
 
-    final Map<String, int> sectorCounts = {};
-    for (final anomaly in anomalies) {
-      final name = anomaly.sector.trim().isEmpty
-          ? 'Secteur non précisé'
-          : anomaly.sector;
-      sectorCounts[name] = (sectorCounts[name] ?? 0) + 1;
-    }
-    final sectorEntries = sectorCounts.entries.toList()
+    int asInt(dynamic value) => int.tryParse(value?.toString() ?? '') ?? 0;
+    double asDouble(dynamic value) =>
+        double.tryParse(value?.toString() ?? '') ?? 0.0;
+
+    final pending = asInt(byStatus['EN_ATTENTE']);
+    final inProgress = asInt(byStatus['EN_COURS_DE_TRAITEMENT']);
+    final treated = asInt(byStatus['TRAITEE']);
+    final total = asInt(dashboardStats['total']);
+    final treatmentRate = asDouble(dashboardStats['treatment_rate']);
+
+    final sectorEntries = ((dashboardStats['by_sector'] as List?) ?? [])
+        .whereType<Map>()
+        .map((item) => MapEntry(
+              (item['sector_name'] ?? 'Secteur non précisé').toString(),
+              asInt(item['count']),
+            ))
+        .toList()
       ..sort((a, b) => b.value.compareTo(a.value));
     final maxSectorCount = sectorEntries.isEmpty
         ? 1
         : sectorEntries.first.value;
 
+    final categoryEntries = ((dashboardStats['by_category'] as List?) ?? [])
+        .whereType<Map>()
+        .map((item) => MapEntry(
+              (item['category_name'] ?? 'Autre').toString(),
+              asInt(item['count']),
+            ))
+        .toList();
+    final maxCategoryCount = categoryEntries.isEmpty
+        ? 1
+        : categoryEntries.map((entry) => entry.value).reduce((a, b) => a > b ? a : b);
+
+    final evolution = ((dashboardStats['evolution_30_days'] as List?) ?? [])
+        .whereType<Map>()
+        .toList();
+    final recentAnomalies = ((dashboardStats['recent_anomalies'] as List?) ?? [])
+        .whereType<Map>()
+        .toList();
+
     final roleLabel = switch (widget.role) {
       'ADMIN' => 'Administrateur • Tous les secteurs',
+      'CHEF_SERVICE' => 'Chef de service • Tous les secteurs',
       'CHEF_SECTEUR' => 'Chef de secteur • AGADIR, INZEGANE, AIT MELLOUL',
-      _ => 'Technicien • Mes déclarations',
-    };
+     _     => 'Technicien • Mes déclarations',
+   };
 
     return SafeArea(
       child: RefreshIndicator(
-        onRefresh: loadAnomalies,
+        onRefresh: refreshDashboard,
         child: ListView(
           padding: const EdgeInsets.fromLTRB(18, 16, 18, 28),
           children: [
@@ -698,7 +784,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 ),
                 IconButton(
                   tooltip: 'Actualiser',
-                  onPressed: isLoading ? null : loadAnomalies,
+                  onPressed: isDashboardLoading ? null : refreshDashboard,
                   icon: const Icon(Icons.refresh_rounded, color: primaryColor),
                 ),
               ],
@@ -777,7 +863,7 @@ class _DashboardPageState extends State<DashboardPage> {
                     ),
                   ),
                 ),
-                if (!isLoading)
+                if (!isDashboardLoading)
                   Text(
                     '$total anomalie${total > 1 ? 's' : ''}',
                     style: const TextStyle(
@@ -789,12 +875,12 @@ class _DashboardPageState extends State<DashboardPage> {
               ],
             ),
             const SizedBox(height: 13),
-            if (isLoading)
+            if (isDashboardLoading)
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 35),
                 child: Center(child: CircularProgressIndicator()),
               )
-            else if (loadError != null) ...[
+            else if (dashboardLoadError != null) ...[
               Container(
                 padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(
@@ -807,13 +893,13 @@ class _DashboardPageState extends State<DashboardPage> {
                     const Icon(Icons.cloud_off_outlined, color: Colors.red),
                     const SizedBox(height: 8),
                     Text(
-                      loadError!,
+                      dashboardLoadError!,
                       textAlign: TextAlign.center,
                       style: TextStyle(color: Colors.red.shade800, fontSize: 12),
                     ),
                     const SizedBox(height: 8),
                     TextButton.icon(
-                      onPressed: loadAnomalies,
+                      onPressed: refreshDashboard,
                       icon: const Icon(Icons.refresh),
                       label: const Text('Réessayer'),
                     ),
@@ -1008,6 +1094,139 @@ class _DashboardPageState extends State<DashboardPage> {
                   ],
                 ),
               ),
+              if (categoryEntries.isNotEmpty) ...[
+                const SizedBox(height: 18),
+                Container(
+                  padding: const EdgeInsets.all(18),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: const Color(0xFFE8EEF3)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Répartition par catégorie',
+                        style: TextStyle(
+                          color: navyColor,
+                          fontSize: 14,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 15),
+                      ...categoryEntries.map((entry) => Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        entry.key,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(fontSize: 12, color: navyColor),
+                                      ),
+                                    ),
+                                    Text('${entry.value}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                                  ],
+                                ),
+                                const SizedBox(height: 6),
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(20),
+                                  child: LinearProgressIndicator(
+                                    value: entry.value / maxCategoryCount,
+                                    minHeight: 7,
+                                    backgroundColor: const Color(0xFFEAF0F5),
+                                    valueColor: const AlwaysStoppedAnimation<Color>(primaryColor),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )),
+                    ],
+                  ),
+                ),
+              ],
+              if (evolution.isNotEmpty) ...[
+                const SizedBox(height: 18),
+                Container(
+                  padding: const EdgeInsets.all(18),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: const Color(0xFFE8EEF3)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Évolution des déclarations (30 jours)',
+                        style: TextStyle(color: navyColor, fontSize: 14, fontWeight: FontWeight.bold),
+                      ),
+                      const SizedBox(height: 12),
+                      ...evolution.map((item) {
+                        final count = asInt(item['count']);
+                        final date = DateTime.tryParse((item['date'] ?? '').toString());
+                        final label = date == null ? (item['date'] ?? '').toString() : DateFormat('dd/MM').format(date);
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 7),
+                          child: Row(
+                            children: [
+                              SizedBox(width: 48, child: Text(label, style: const TextStyle(fontSize: 10, color: Colors.blueGrey))),
+                              Expanded(
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(10),
+                                  child: LinearProgressIndicator(
+                                    value: total == 0 ? 0 : count / (total == 0 ? 1 : total),
+                                    minHeight: 7,
+                                    backgroundColor: const Color(0xFFEAF0F5),
+                                    valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF3285D5)),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              SizedBox(width: 22, child: Text('$count', textAlign: TextAlign.end, style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold))),
+                            ],
+                          ),
+                        );
+                      }),
+                    ],
+                  ),
+                ),
+              ],
+              if (recentAnomalies.isNotEmpty) ...[
+                const SizedBox(height: 18),
+                Container(
+                  padding: const EdgeInsets.all(18),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: const Color(0xFFE8EEF3)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Les 10 dernières anomalies', style: TextStyle(color: navyColor, fontSize: 14, fontWeight: FontWeight.bold)),
+                      const SizedBox(height: 10),
+                      ...recentAnomalies.map((item) {
+                        final title = (item['title'] ?? item['category_name'] ?? item['reference'] ?? 'Anomalie').toString();
+                        final sector = (item['sector_name'] ?? 'Secteur non précisé').toString();
+                        final status = (item['status'] ?? '').toString();
+                        return ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: const Icon(Icons.warning_amber_outlined, color: primaryColor),
+                          title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                          subtitle: Text('$sector • $status', style: const TextStyle(fontSize: 10)),
+                        );
+                      }),
+                    ],
+                  ),
+                ),
+              ],
             ],
             const SizedBox(height: 22),
             InkWell(
@@ -1352,20 +1571,22 @@ class _NewAnomalyPageState extends State<NewAnomalyPage> {
         ? otherCategoryController.text.trim()
         : selectedCategory!;
 
+
     final rawLocation = locationController.text.trim();
     String? latitude;
     String? longitude;
     String? locationAddress = rawLocation;
+
     final gpsCoordinates = extractGpsCoordinates(rawLocation);
 
     if (gpsCoordinates != null) {
       latitude = gpsCoordinates.latitude.toStringAsFixed(6);
       longitude = gpsCoordinates.longitude.toStringAsFixed(6);
       locationAddress = null;
-    } else if (Uri.tryParse(rawLocation)?.hasScheme == true) {
-      _showMessage('Lien Google Maps non reconnu. Collez un lien complet ou les coordonnées GPS.');
-      return;
     }
+// Si ce sont des coordonnées GPS, on extrait latitude/longitude.
+// Sinon, on conserve le texte ou le lien Google Maps dans locationAddress.
+
 
     setState(() => isSubmitting = true);
 
@@ -1790,11 +2011,15 @@ class AnomaliesPage extends StatelessWidget {
   final Future<void> Function() onRefresh;
   final String? statusFilter;
   final VoidCallback? onClearFilter;
+  final TextEditingController referenceSearchController;
+  final ValueChanged<String> onSearch;
 
   const AnomaliesPage({
     super.key,
     required this.anomalies,
     required this.onRefresh,
+    required this.referenceSearchController,
+    required this.onSearch,
     this.isAdmin = false,
     this.role = 'TECHNICIEN',
     required this.onUpdated,
@@ -1806,6 +2031,8 @@ class AnomaliesPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final canSearchByReference = role == 'CHEF_SECTEUR';
+
     return Scaffold(
       appBar: AppBar(
         title: Text(
@@ -1827,55 +2054,85 @@ class AnomaliesPage extends StatelessWidget {
           ),
         ],
       ),
-      body: RefreshIndicator(
-        onRefresh: onRefresh,
-        child: isLoading
-            ? ListView(
-                children: [
-                  SizedBox(height: 180),
-                  Center(child: CircularProgressIndicator()),
-                ],
-              )
-            : loadError != null
-                ? ListView(
-                    padding: const EdgeInsets.all(20),
-                    children: [
-                      const SizedBox(height: 100),
-                      const Icon(Icons.cloud_off_outlined, size: 55, color: Colors.red),
-                      const SizedBox(height: 15),
-                      Center(child: Text(loadError!)),
-                      const SizedBox(height: 15),
-                      Center(
-                        child: ElevatedButton.icon(
-                          onPressed: onRefresh,
-                          icon: const Icon(Icons.refresh),
-                          label: const Text('Réessayer'),
-                        ),
-                      ),
-                    ],
-                  )
-                : anomalies.isEmpty
-                    ? ListView(
-                        children: [
-                          SizedBox(height: 120),
-                          EmptyState(
-                            icon: Icons.assignment_outlined,
-                            title: 'Aucune anomalie',
-                            message: statusFilter == null
-                                ? 'Aucune déclaration accessible pour le moment.'
-                                : 'Aucune anomalie avec le statut « $statusFilter ».',
-                          ),
-                        ],
-                      )
-                    : ListView.builder(
-                        padding: const EdgeInsets.all(16),
-                        itemCount: anomalies.length,
-                        itemBuilder: (context, index) => AnomalyTile(
-                           item: anomalies[index],
-                           role: role,
-                           onUpdated: onUpdated,
-                         ),
-                      ),
+      body: Column(
+        children: [
+          if (canSearchByReference)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+              child: TextField(
+                controller: referenceSearchController,
+                textInputAction: TextInputAction.search,
+                onSubmitted: onSearch,
+                decoration: InputDecoration(
+                  hintText: 'Rechercher par référence',
+                  prefixIcon: const Icon(Icons.search),
+                  suffixIcon: IconButton(
+                    tooltip: 'Rechercher',
+                    onPressed: () => onSearch(referenceSearchController.text),
+                    icon: const Icon(Icons.arrow_forward),
+                  ),
+                ),
+              ),
+            ),
+          Expanded(
+            child: RefreshIndicator(
+              onRefresh: onRefresh,
+              child: isLoading
+                  ? ListView(
+                      children: const [
+                        SizedBox(height: 180),
+                        Center(child: CircularProgressIndicator()),
+                      ],
+                    )
+                  : loadError != null
+                      ? ListView(
+                          padding: const EdgeInsets.all(20),
+                          children: [
+                            const SizedBox(height: 100),
+                            const Icon(Icons.cloud_off_outlined,
+                                size: 55, color: Colors.red),
+                            const SizedBox(height: 15),
+                            Center(child: Text(loadError!)),
+                            const SizedBox(height: 15),
+                            Center(
+                              child: ElevatedButton.icon(
+                                onPressed: onRefresh,
+                                icon: const Icon(Icons.refresh),
+                                label: const Text('Réessayer'),
+                              ),
+                            ),
+                          ],
+                        )
+                      : anomalies.isEmpty
+                          ? ListView(
+                              children: [
+                                const SizedBox(height: 120),
+                                EmptyState(
+                                  icon: Icons.assignment_outlined,
+                                  title: 'Aucune anomalie',
+                                  message: statusFilter == null
+                                      ? (canSearchByReference &&
+                                              referenceSearchController.text
+                                                  .trim()
+                                                  .isNotEmpty
+                                          ? 'Aucune anomalie trouvée pour cette référence.'
+                                          : 'Aucune déclaration accessible pour le moment.')
+                                      : 'Aucune anomalie avec le statut « $statusFilter ».',
+                                ),
+                              ],
+                            )
+                          : ListView.builder(
+                              padding: const EdgeInsets.all(16),
+                              itemCount: anomalies.length,
+                              itemBuilder: (context, index) => AnomalyTile(
+                                item: anomalies[index],
+                                role: role,
+                                onUpdated: onUpdated,
+                              ),
+                            ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1892,6 +2149,57 @@ class AnomalyTile extends StatelessWidget {
     required this.role,
     required this.onUpdated,
   });
+
+  Future<void> _confirmDelete(BuildContext context) async {
+    if (role != 'ADMIN') return;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Supprimer l’anomalie ?'),
+        content: const Text(
+          'Cette action supprimera définitivement l’anomalie, son historique et ses photos. Continuer ?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Annuler'),
+          ),
+          FilledButton.icon(
+            style: FilledButton.styleFrom(
+              backgroundColor: Colors.red.shade700,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            icon: const Icon(Icons.delete_outline),
+            label: const Text('Supprimer'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true) return;
+
+    try {
+      await ApiService.deleteAnomaly(item.id);
+      await onUpdated();
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Anomalie supprimée avec succès.'),
+          backgroundColor: Colors.green,
+        ),
+      );
+    } catch (error) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(error.toString().replaceFirst('Exception: ', '')),
+          backgroundColor: Colors.red.shade700,
+        ),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1934,20 +2242,32 @@ class AnomalyTile extends StatelessWidget {
           ),
         ),
         isThreeLine: true,
-        trailing: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-          decoration: BoxDecoration(
-            color: color.withValues(alpha: 0.12),
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Text(
-            item.status,
-            style: TextStyle(
-              color: color,
-              fontSize: 10,
-              fontWeight: FontWeight.bold,
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              decoration: BoxDecoration(
+                color: color.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                item.status,
+                style: TextStyle(
+                  color: color,
+                  fontSize: 10,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
             ),
-          ),
+            if (role == 'ADMIN')
+              IconButton(
+                tooltip: 'Supprimer cette anomalie',
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _confirmDelete(context),
+                icon: const Icon(Icons.delete_outline, color: Colors.red),
+              ),
+          ],
         ),
         onTap: () => showModalBottomSheet(
           context: context,
@@ -2022,43 +2342,23 @@ class AnomalyDetailsSheet extends StatelessWidget {
                 value: item.method,
               ),
               const SizedBox(height: 12),
-              Text(
-                'Photos (${item.photoIds.length + item.photos.length})',
-                style: const TextStyle(fontWeight: FontWeight.bold),
+              const Text(
+                'Photos de l’anomalie',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 10),
               if (item.photoIds.isEmpty && item.photos.isEmpty)
                 const Text('Aucune photo disponible.')
-              else
-                SizedBox(
-                  height: 105,
-                  child: ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    itemCount: item.photoIds.length + item.photos.length,
-                    separatorBuilder: (_, __) => const SizedBox(width: 8),
-                    itemBuilder: (_, index) {
-                      if (index < item.photoIds.length) {
-                        return RemotePhotoThumbnail(
-                          photoId: item.photoIds[index],
-                          size: 105,
-                        );
-                      }
-                      final localIndex = index - item.photoIds.length;
-                      return ClipRRect(
-                        borderRadius: BorderRadius.circular(10),
-                        child: Image.file(
-                          File(item.photos[localIndex].path),
-                          width: 105,
-                          fit: BoxFit.cover,
-                        ),
-                      );
-                    },
-                  ),
-                ),
+              else ...[
+                _buildAnomalyPhotoGroup(context, item, 'AVANT'),
+                const SizedBox(height: 14),
+                _buildAnomalyPhotoGroup(context, item, 'APRES'),
+              ],
               const SizedBox(height: 18),
-              if (role == 'ADMIN' || role == 'CHEF_SECTEUR')
+              if (role == 'ADMIN' || role == 'CHEF_SERVICE' || role == 'CHEF_SECTEUR')
                 TreatmentActions(
                   anomaly: item,
+                  role: role,
                   onUpdated: onUpdated,
                 ),
               const SizedBox(height: 12),
@@ -2077,13 +2377,104 @@ class AnomalyDetailsSheet extends StatelessWidget {
   }
 }
 
+Widget _buildAnomalyPhotoGroup(
+  BuildContext context,
+  AnomalyRecord item,
+  String photoType,
+) {
+  final indices = <int>[];
+  for (var i = 0; i < item.photoIds.length; i++) {
+    final type = i < item.photoTypes.length
+        ? item.photoTypes[i].toUpperCase()
+        : 'AVANT';
+    if (type == photoType) indices.add(i);
+  }
+
+  final localPhotos = photoType == 'AVANT' ? item.photos : <XFile>[];
+  final count = indices.length + localPhotos.length;
+  final label = photoType == 'AVANT' ? 'AVANT TRAITEMENT' : 'APRÈS TRAITEMENT';
+
+  return Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text(
+        '$label ($count)',
+        style: const TextStyle(
+          color: navyColor,
+          fontWeight: FontWeight.w700,
+          fontSize: 13,
+        ),
+      ),
+      const SizedBox(height: 8),
+      if (count == 0)
+        const Text(
+          'Aucune photo disponible.',
+          style: TextStyle(color: Colors.blueGrey, fontSize: 12),
+        )
+      else
+        SizedBox(
+          height: 105,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            itemCount: count,
+            separatorBuilder: (_, __) => const SizedBox(width: 8),
+            itemBuilder: (context, index) {
+              if (index < indices.length) {
+                return RemotePhotoThumbnail(
+                  photoId: item.photoIds[indices[index]],
+                  size: 105,
+                );
+              }
+
+              final localIndex = index - indices.length;
+              final file = File(localPhotos[localIndex].path);
+              return GestureDetector(
+                onTap: () => showDialog<void>(
+                  context: context,
+                  builder: (dialogContext) => Dialog(
+                    backgroundColor: Colors.black,
+                    insetPadding: const EdgeInsets.all(12),
+                    child: Stack(
+                      children: [
+                        InteractiveViewer(
+                          minScale: 0.5,
+                          maxScale: 5,
+                          child: Image.file(file, fit: BoxFit.contain),
+                        ),
+                        Positioned(
+                          top: 4,
+                          right: 4,
+                          child: IconButton(
+                            onPressed: () => Navigator.pop(dialogContext),
+                            icon: const Icon(Icons.close, color: Colors.white),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: Image.file(file, width: 105, fit: BoxFit.cover),
+                ),
+              );
+            },
+          ),
+        ),
+    ],
+  );
+}
+
+
 class TreatmentActions extends StatefulWidget {
   final AnomalyRecord anomaly;
+  final String role;
   final Future<void> Function() onUpdated;
 
   const TreatmentActions({
     super.key,
     required this.anomaly,
+    required this.role,
     required this.onUpdated,
   });
 
@@ -2152,6 +2543,88 @@ class _TreatmentActionsState extends State<TreatmentActions> {
         backgroundColor: isError ? Colors.red.shade700 : Colors.green.shade700,
       ),
     );
+  }
+
+  Future<void> _sendManualEmail() async {
+    if (_isSaving) return;
+
+    final recipientsController = TextEditingController();
+    final shouldSend = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Envoyer l’anomalie par e-mail'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Saisissez une ou plusieurs adresses e-mail. Séparez-les par une virgule ou un point-virgule.',
+              style: TextStyle(fontSize: 13),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: recipientsController,
+              keyboardType: TextInputType.emailAddress,
+              minLines: 2,
+              maxLines: 4,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: 'Destinataires',
+                hintText: 'exemple@iam.ma, autre@iam.ma',
+                prefixIcon: Icon(Icons.email_outlined),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Annuler'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            icon: const Icon(Icons.send),
+            label: const Text('Envoyer'),
+          ),
+        ],
+      ),
+    );
+
+    if (shouldSend != true || !mounted) {
+      recipientsController.dispose();
+      return;
+    }
+
+    final recipients = recipientsController.text
+        .split(RegExp(r'[,;\n]+'))
+        .map((address) => address.trim())
+        .where((address) => address.isNotEmpty)
+        .toSet()
+        .toList();
+    recipientsController.dispose();
+
+    if (recipients.isEmpty) {
+      _showMessage('Saisissez au moins une adresse e-mail.', isError: true);
+      return;
+    }
+
+    setState(() => _isSaving = true);
+    try {
+      final message = await ApiService.sendManualAnomalyEmail(
+        anomalyId: widget.anomaly.id,
+        recipients: recipients,
+      );
+      if (!mounted) return;
+      _showMessage(message);
+    } catch (error) {
+      if (!mounted) return;
+      _showMessage(
+        error.toString().replaceFirst('Exception: ', ''),
+        isError: true,
+      );
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
+    }
   }
 
   Future<void> _updateStatus({
@@ -2261,6 +2734,21 @@ class _TreatmentActionsState extends State<TreatmentActions> {
               ),
             ),
           ] else if (isInProgress) ...[
+            if (widget.role == 'ADMIN' || widget.role == 'CHEF_SECTEUR') ...[
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: _isSaving ? null : _sendManualEmail,
+                  icon: const Icon(Icons.email_outlined),
+                  label: const Text('ENVOYER PAR E-MAIL'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: primaryColor,
+                    side: const BorderSide(color: primaryColor),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
             const Text(
               'Ajoutez les photos après intervention pour clôturer cette anomalie.',
               style: TextStyle(color: Colors.blueGrey, fontSize: 12),
@@ -2370,14 +2858,53 @@ class RemotePhotoThumbnail extends StatelessWidget {
       future: ApiService.getAnomalyPhoto(photoId),
       builder: (context, snapshot) {
         if (snapshot.hasData) {
-          return ClipRRect(
-            borderRadius: BorderRadius.circular(10),
-            child: Image.memory(
-              snapshot.data!,
-              width: size,
-              height: size,
-              fit: BoxFit.cover,
-              errorBuilder: (_, __, ___) => _placeholder(),
+          final imageBytes = snapshot.data!;
+          return GestureDetector(
+            onTap: () => showDialog<void>(
+              context: context,
+              builder: (dialogContext) => Dialog(
+                backgroundColor: Colors.black,
+                insetPadding: const EdgeInsets.all(12),
+                child: Stack(
+                  children: [
+                    Center(
+                      child: InteractiveViewer(
+                        minScale: 0.5,
+                        maxScale: 5,
+                        child: Image.memory(
+                          imageBytes,
+                          fit: BoxFit.contain,
+                          errorBuilder: (_, __, ___) => const Center(
+                            child: Icon(
+                              Icons.broken_image_outlined,
+                              color: Colors.white,
+                              size: 48,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      top: 4,
+                      right: 4,
+                      child: IconButton(
+                        onPressed: () => Navigator.pop(dialogContext),
+                        icon: const Icon(Icons.close, color: Colors.white),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: Image.memory(
+                imageBytes,
+                width: size,
+                height: size,
+                fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) => _placeholder(),
+              ),
             ),
           );
         }
@@ -2417,9 +2944,11 @@ class ProfilePage extends StatelessWidget {
   Widget build(BuildContext context) {
     final roleLabel = role == 'ADMIN'
         ? 'Administrateur'
-        : role == 'CHEF_SECTEUR'
-            ? 'Chef de secteur'
-            : 'Technicien';
+        : role == 'CHEF_SERVICE'
+            ? 'Chef de service'
+            : role == 'CHEF_SECTEUR'
+                ? 'Chef de secteur'
+                : 'Technicien';
 
     return Scaffold(
       appBar: AppBar(
