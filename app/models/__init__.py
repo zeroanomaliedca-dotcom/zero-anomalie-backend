@@ -5,6 +5,7 @@ from app.models.category import Category
 from app.models.anomaly import Anomaly
 from app.models.anomaly_photo import AnomalyPhoto
 from app.models.history import History
+from app.models.anomaly_email_log import AnomalyEmailLog
 
 __all__ = [
     "Sector",
@@ -12,5 +13,6 @@ __all__ = [
     "Category",
     "Anomaly",
     "AnomalyPhoto",
-    "History"
+    "History",
+    "AnomalyEmailLog",
 ]

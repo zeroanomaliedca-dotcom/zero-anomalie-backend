@@ -335,6 +335,7 @@ def send_anomaly_email(anomaly_id):
     sent, message = send_manual_anomaly_email(
         anomaly=anomaly,
         recipients=recipients,
+        user=user,
     )
 
     if not sent:

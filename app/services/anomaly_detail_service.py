@@ -7,13 +7,14 @@ from app.models import (
     User,
     AnomalyPhoto,
     History,
+    AnomalyEmailLog,
 )
 
 
 def get_anomaly_details(anomaly):
     """
     Retourne les informations détaillées d'une anomalie,
-    ses photos et son historique.
+    ses photos, son historique de statut et ses e-mails.
     """
 
     sector = db.session.get(Sector, anomaly.sector_id)
@@ -31,6 +32,16 @@ def get_anomaly_details(anomaly):
         History.query
         .filter_by(anomaly_id=anomaly.id)
         .order_by(History.created_at.asc())
+        .all()
+    )
+
+    email_logs = (
+        AnomalyEmailLog.query
+        .filter_by(anomaly_id=anomaly.id)
+        .order_by(
+            AnomalyEmailLog.attempted_at.desc(),
+            AnomalyEmailLog.id.desc(),
+        )
         .all()
     )
 
@@ -72,6 +83,11 @@ def get_anomaly_details(anomaly):
                 if user else None
             ),
         })
+
+    email_history = [
+        email_log.to_dict()
+        for email_log in email_logs
+    ]
 
     return {
         "id": anomaly.id,
@@ -132,4 +148,14 @@ def get_anomaly_details(anomaly):
 
         "photos": photo_list,
         "history": history_list,
+        "email_history": email_history,
+        "email_status": (
+            "Non envoyé"
+            if not email_logs
+            else (
+                "Envoyé"
+                if any(log.status == "SENT" for log in email_logs)
+                else "Échec"
+            )
+        ),
     }

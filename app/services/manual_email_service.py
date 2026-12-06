@@ -7,7 +7,7 @@ import mimetypes
 import urllib.request
 import urllib.error
 
-from datetime import timezone
+from datetime import datetime, timezone
 from email.utils import parseaddr
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -15,7 +15,12 @@ from zoneinfo import ZoneInfo
 from flask import current_app
 
 from app.extensions import db
-from app.models import Category, Sector, User
+from app.models import (
+    Category,
+    Sector,
+    User,
+    AnomalyEmailLog,
+)
 
 
 _EMAIL_RE = re.compile(
@@ -152,11 +157,51 @@ def _send_with_apps_script(payload):
     return result
 
 
-def send_manual_anomaly_email(anomaly, recipients):
+def _recipients_for_log(recipients):
+    if not isinstance(recipients, list):
+        return []
+
+    return [
+        item.strip()
+        for item in recipients
+        if isinstance(item, str) and item.strip()
+    ]
+
+
+def _save_email_log(
+    anomaly,
+    user,
+    recipients,
+    status,
+    error_message=None,
+):
+    log_entry = AnomalyEmailLog(
+        anomaly_id=anomaly.id,
+        user_id=user.id if user else None,
+        recipients=_recipients_for_log(recipients),
+        status=status,
+        attempted_at=datetime.now(timezone.utc),
+        sent_at=(
+            datetime.now(timezone.utc)
+            if status == "SENT"
+            else None
+        ),
+        error_message=error_message,
+    )
+
+    db.session.add(log_entry)
+    db.session.commit()
+
+
+def send_manual_anomaly_email(anomaly, recipients, user=None):
     """
-    Envoi manuel d'une anomalie aux adresses saisies
-    dans l'application, via Google Apps Script.
+    Envoi manuel d'une anomalie via Google Apps Script.
+
+    Chaque tentative est enregistrée dans anomaly_email_logs,
+    qu'elle soit réussie ou échouée.
     """
+
+    to_recipients = _recipients_for_log(recipients)
 
     try:
         to_recipients = _validated_recipients(recipients)
@@ -282,7 +327,25 @@ Application ZÉRO ANOMALIE
             "attachments": attachments,
         }
 
-        result = _send_with_apps_script(payload)
+        _send_with_apps_script(payload)
+
+        try:
+            _save_email_log(
+                anomaly=anomaly,
+                user=user,
+                recipients=to_recipients,
+                status="SENT",
+            )
+        except Exception:
+            db.session.rollback()
+            current_app.logger.exception(
+                "E-mail envoyé mais historique non enregistré pour %s.",
+                anomaly.reference,
+            )
+            return (
+                True,
+                "E-mail envoyé, mais son historique n'a pas pu être enregistré."
+            )
 
         current_app.logger.info(
             "E-mail manuel envoyé pour %s à %s (%s photo(s)).",
@@ -296,20 +359,37 @@ Application ZÉRO ANOMALIE
             f"E-mail envoyé à {len(to_recipients)} destinataire(s).",
         )
 
-    except ValueError as error:
-        return False, str(error)
+    except Exception as error:
+        error_message = str(error)
 
-    except urllib.error.HTTPError as error:
-        current_app.logger.error(
-            "Erreur HTTP Apps Script : %s",
-            error.code,
-        )
-        return (
-            False,
-            "Le service Google Apps Script a refusé la requête.",
-        )
+        try:
+            _save_email_log(
+                anomaly=anomaly,
+                user=user,
+                recipients=to_recipients,
+                status="FAILED",
+                error_message=error_message,
+            )
+        except Exception:
+            db.session.rollback()
+            current_app.logger.exception(
+                "Impossible d'enregistrer l'échec d'envoi pour %s.",
+                getattr(anomaly, "reference", "inconnue"),
+            )
 
-    except Exception:
+        if isinstance(error, ValueError):
+            return False, error_message
+
+        if isinstance(error, urllib.error.HTTPError):
+            current_app.logger.error(
+                "Erreur HTTP Apps Script : %s",
+                error.code,
+            )
+            return (
+                False,
+                "Le service Google Apps Script a refusé la requête.",
+            )
+
         current_app.logger.exception(
             "Échec de l'envoi manuel pour l'anomalie %s.",
             getattr(anomaly, "reference", "inconnue"),

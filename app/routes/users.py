@@ -485,3 +485,71 @@ def delete_user(user_id):
         "message": "Compte supprimÃ©. Son historique est conservÃ©."
     }), 200
 
+# =====================================================
+# 6. CHANGER SON PROPRE MOT DE PASSE
+# Tous les utilisateurs authentifiés
+# =====================================================
+
+@users_bp.post("/change-password")
+@jwt_required()
+def change_own_password():
+
+    user = current_user()
+
+    if not user:
+        return jsonify({
+            "status": "error",
+            "message": "Session invalide. Veuillez vous reconnecter."
+        }), 401
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({
+            "status": "error",
+            "message": "Données invalides."
+        }), 400
+
+    current_password = data.get("current_password")
+    new_password = data.get("new_password")
+
+    if not isinstance(current_password, str) or not current_password:
+        return jsonify({
+            "status": "error",
+            "message": "Veuillez saisir votre mot de passe actuel."
+        }), 400
+
+    if not isinstance(new_password, str) or len(new_password) < 12:
+        return jsonify({
+            "status": "error",
+            "message": "Le nouveau mot de passe doit contenir au moins 12 caractères."
+        }), 400
+
+    if not user.check_password(current_password):
+        return jsonify({
+            "status": "error",
+            "message": "Votre mot de passe actuel est incorrect."
+        }), 400
+
+    if user.check_password(new_password):
+        return jsonify({
+            "status": "error",
+            "message": "Le nouveau mot de passe doit être différent de l'ancien."
+        }), 400
+
+    user.set_password(new_password)
+
+    try:
+        db.session.commit()
+
+    except Exception:
+        db.session.rollback()
+        return jsonify({
+            "status": "error",
+            "message": "Impossible de modifier le mot de passe."
+        }), 500
+
+    return jsonify({
+        "status": "success",
+        "message": "Votre mot de passe a été modifié avec succès."
+    }), 200
