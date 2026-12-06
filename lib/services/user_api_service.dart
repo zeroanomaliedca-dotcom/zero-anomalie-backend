@@ -181,4 +181,33 @@ class UserApiService {
       throw Exception(_message(data));
     }
   }
+
+  // =====================================================
+  // 6. CHANGER SON PROPRE MOT DE PASSE
+  // Tous les utilisateurs authentifiés
+  // =====================================================
+
+  static Future<String> changePassword({
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    final response = await http
+        .post(
+          Uri.parse('${ApiService.baseUrl}/api/users/change-password'),
+          headers: await _headers(),
+          body: jsonEncode({
+            'current_password': currentPassword,
+            'new_password': newPassword,
+          }),
+        )
+        .timeout(const Duration(seconds: 20));
+
+    final data = _decode(response);
+
+    if (response.statusCode == 200) {
+      return _message(data);
+    }
+
+    throw Exception(_message(data));
+  }
 }

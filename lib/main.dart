@@ -1,14 +1,19 @@
 import 'dart:io';
 import 'dart:typed_data';
-
+import 'services/user_api_service.dart';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
+
 import 'services/api_service.dart';
+import 'services/idle_session_guard.dart';
 import 'reports_page.dart';
 import 'users_page.dart';
 import 'challenge_page.dart';
+
+final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
+
 void main() {
   runApp(const ZeroAnomalieApp());
 }
@@ -77,6 +82,14 @@ class ZeroAnomalieApp extends StatelessWidget {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       title: 'ZÉRO ANOMALIE',
+      navigatorKey: appNavigatorKey,
+      builder: (context, child) {
+        return IdleSessionGuard(
+          navigatorKey: appNavigatorKey,
+          loginPageBuilder: () => const LoginPage(),
+          child: child ?? const SizedBox.shrink(),
+        );
+      },
       theme: ThemeData(
         useMaterial3: true,
         scaffoldBackgroundColor: backgroundColor,
@@ -725,12 +738,32 @@ class _DashboardPageState extends State<DashboardPage> {
         ? 1
         : categoryEntries.map((entry) => entry.value).reduce((a, b) => a > b ? a : b);
 
+    // N'afficher que les déclarations des 7 derniers jours (aujourd'hui inclus).
+    // L'API fournit les 30 derniers jours : on filtre ici sans modifier le backend.
+    final today = DateTime.now();
+    final todayStart = DateTime(today.year, today.month, today.day);
+    final firstDayOfPeriod = todayStart.subtract(const Duration(days: 6));
+
     final evolution = ((dashboardStats['evolution_30_days'] as List?) ?? [])
         .whereType<Map>()
-        .toList();
-    final recentAnomalies = ((dashboardStats['recent_anomalies'] as List?) ?? [])
-        .whereType<Map>()
-        .toList();
+        .where((item) {
+          final parsedDate = DateTime.tryParse((item['date'] ?? '').toString());
+          if (parsedDate == null) return false;
+          final localDate = parsedDate.toLocal();
+          final day = DateTime(localDate.year, localDate.month, localDate.day);
+          return !day.isBefore(firstDayOfPeriod) && !day.isAfter(todayStart);
+        })
+        .toList()
+      ..sort((a, b) {
+        final dateA = DateTime.tryParse((a['date'] ?? '').toString()) ?? DateTime(1970);
+        final dateB = DateTime.tryParse((b['date'] ?? '').toString()) ?? DateTime(1970);
+        return dateA.compareTo(dateB);
+      });
+
+    final maxEvolutionCount = evolution.fold<int>(1, (maximum, item) {
+      final count = asInt(item['count']);
+      return count > maximum ? count : maximum;
+    });
 
     final roleLabel = switch (widget.role) {
       'ADMIN' => 'Administrateur • Tous les secteurs',
@@ -1163,7 +1196,7 @@ class _DashboardPageState extends State<DashboardPage> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       const Text(
-                        'Évolution des déclarations (30 jours)',
+                        'Évolution des déclarations (7 derniers jours)',
                         style: TextStyle(color: navyColor, fontSize: 14, fontWeight: FontWeight.bold),
                       ),
                       const SizedBox(height: 12),
@@ -1180,7 +1213,7 @@ class _DashboardPageState extends State<DashboardPage> {
                                 child: ClipRRect(
                                   borderRadius: BorderRadius.circular(10),
                                   child: LinearProgressIndicator(
-                                    value: total == 0 ? 0 : count / (total == 0 ? 1 : total),
+                                    value: count / maxEvolutionCount,
                                     minHeight: 7,
                                     backgroundColor: const Color(0xFFEAF0F5),
                                     valueColor: const AlwaysStoppedAnimation<Color>(Color(0xFF3285D5)),
@@ -1191,36 +1224,6 @@ class _DashboardPageState extends State<DashboardPage> {
                               SizedBox(width: 22, child: Text('$count', textAlign: TextAlign.end, style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold))),
                             ],
                           ),
-                        );
-                      }),
-                    ],
-                  ),
-                ),
-              ],
-              if (recentAnomalies.isNotEmpty) ...[
-                const SizedBox(height: 18),
-                Container(
-                  padding: const EdgeInsets.all(18),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(color: const Color(0xFFE8EEF3)),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text('Les 10 dernières anomalies', style: TextStyle(color: navyColor, fontSize: 14, fontWeight: FontWeight.bold)),
-                      const SizedBox(height: 10),
-                      ...recentAnomalies.map((item) {
-                        final title = (item['title'] ?? item['category_name'] ?? item['reference'] ?? 'Anomalie').toString();
-                        final sector = (item['sector_name'] ?? 'Secteur non précisé').toString();
-                        final status = (item['status'] ?? '').toString();
-                        return ListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          leading: const Icon(Icons.warning_amber_outlined, color: primaryColor),
-                          title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-                          subtitle: Text('$sector • $status', style: const TextStyle(fontSize: 10)),
                         );
                       }),
                     ],
@@ -2209,6 +2212,10 @@ class AnomalyTile extends StatelessWidget {
             ? const Color(0xFF3975C6)
             : const Color(0xFFD97706);
 
+    // Alerte pour toute anomalie non traitée depuis plus de 48 heures.
+    final isOverdue = item.status != 'Traitée' &&
+        DateTime.now().difference(item.createdAt) > const Duration(hours: 48);
+
     return Card(
       color: Colors.white,
       elevation: 0,
@@ -2245,6 +2252,18 @@ class AnomalyTile extends StatelessWidget {
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (isOverdue)
+              const Padding(
+                padding: EdgeInsets.only(right: 6),
+                child: Tooltip(
+                  message: 'Attention : anomalie non traitée depuis plus de 48 heures',
+                  child: Icon(
+                    Icons.warning_amber_rounded,
+                    color: Colors.red,
+                    size: 23,
+                  ),
+                ),
+              ),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
               decoration: BoxDecoration(
@@ -2283,7 +2302,7 @@ class AnomalyTile extends StatelessWidget {
   }
 }
 
-class AnomalyDetailsSheet extends StatelessWidget {
+class AnomalyDetailsSheet extends StatefulWidget {
   final AnomalyRecord item;
   final String role;
   final Future<void> Function() onUpdated;
@@ -2296,7 +2315,186 @@ class AnomalyDetailsSheet extends StatelessWidget {
   });
 
   @override
+  State<AnomalyDetailsSheet> createState() => _AnomalyDetailsSheetState();
+}
+
+class _AnomalyDetailsSheetState extends State<AnomalyDetailsSheet> {
+  late Future<Map<String, dynamic>> _detailFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _detailFuture = ApiService.getAnomalyDetail(widget.item.id);
+  }
+
+  Future<void> _refreshEmailHistory() async {
+    if (!mounted) return;
+
+    final future = ApiService.getAnomalyDetail(widget.item.id);
+    setState(() {
+      _detailFuture = future;
+    });
+
+    // FutureBuilder affiche lui-même l'erreur éventuelle.
+    try {
+      await future;
+    } catch (_) {
+      // L'historique reste affiché comme indisponible dans FutureBuilder.
+    }
+  }
+
+  Widget _buildEmailHistory() {
+    return FutureBuilder<Map<String, dynamic>>(
+      future: _detailFuture,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 12),
+            child: Center(
+              child: SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            ),
+          );
+        }
+
+        if (snapshot.hasError) {
+          return const Text(
+            'Impossible de récupérer l’historique des e-mails.',
+            style: TextStyle(color: Colors.red, fontSize: 12),
+          );
+        }
+
+        final details = snapshot.data ?? <String, dynamic>{};
+        final rawHistory = details['email_history'];
+        final emailHistory = rawHistory is List
+            ? rawHistory
+                .whereType<Map>()
+                .map((entry) => Map<String, dynamic>.from(entry))
+                .toList()
+            : <Map<String, dynamic>>[];
+
+        if (emailHistory.isEmpty) {
+          return Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(13),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF4F7FB),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFFE1E8EF)),
+            ),
+            child: const Row(
+              children: [
+                Icon(Icons.mark_email_unread_outlined, color: Colors.blueGrey),
+                SizedBox(width: 9),
+                Expanded(
+                  child: Text(
+                    'Non envoyé',
+                    style: TextStyle(
+                      color: Colors.blueGrey,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        }
+
+        return Column(
+          children: emailHistory.map((entry) {
+            final status = (entry['status'] ?? '').toString().toUpperCase();
+            final isSent = status == 'SENT';
+            final attemptedAt = (entry['sent_at'] ?? entry['attempted_at'] ?? '')
+                .toString();
+            final parsedDate = DateTime.tryParse(attemptedAt)?.toLocal();
+            final dateLabel = parsedDate == null
+                ? 'Date indisponible'
+                : DateFormat('dd/MM/yyyy HH:mm:ss').format(parsedDate);
+            final rawRecipients = entry['recipients'];
+            final recipients = rawRecipients is List
+                ? rawRecipients.map((value) => value.toString()).join(', ')
+                : 'Destinataires non renseignés';
+            final sender = (entry['user_name'] ?? '').toString().trim();
+            final errorMessage = (entry['error_message'] ?? '').toString().trim();
+
+            return Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 9),
+              padding: const EdgeInsets.all(13),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: isSent
+                      ? const Color(0xFFBFE5CF)
+                      : const Color(0xFFF2C5C5),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        isSent ? Icons.check_circle_outline : Icons.error_outline,
+                        color: isSent ? Colors.green.shade700 : Colors.red.shade700,
+                        size: 19,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          isSent ? 'Envoyé' : 'Échec de l’envoi',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            color: isSent ? Colors.green.shade700 : Colors.red.shade700,
+                          ),
+                        ),
+                      ),
+                      Text(
+                        dateLabel,
+                        style: const TextStyle(
+                          color: Colors.blueGrey,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Destinataires : $recipients',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  if (sender.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      'Envoyé par : $sender',
+                      style: const TextStyle(fontSize: 12, color: Colors.blueGrey),
+                    ),
+                  ],
+                  if (!isSent && errorMessage.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      'Motif : $errorMessage',
+                      style: TextStyle(fontSize: 12, color: Colors.red.shade700),
+                    ),
+                  ],
+                ],
+              ),
+            );
+          }).toList(),
+        );
+      },
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final item = widget.item;
+    final role = widget.role;
+
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.all(20),
@@ -2355,11 +2553,19 @@ class AnomalyDetailsSheet extends StatelessWidget {
                 _buildAnomalyPhotoGroup(context, item, 'APRES'),
               ],
               const SizedBox(height: 18),
+              const Text(
+                'Historique des e-mails',
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+              ),
+              const SizedBox(height: 10),
+              _buildEmailHistory(),
+              const SizedBox(height: 18),
               if (role == 'ADMIN' || role == 'CHEF_SERVICE' || role == 'CHEF_SECTEUR')
                 TreatmentActions(
                   anomaly: item,
                   role: role,
-                  onUpdated: onUpdated,
+                  onUpdated: widget.onUpdated,
+                  onEmailSent: _refreshEmailHistory,
                 ),
               const SizedBox(height: 12),
               SizedBox(
@@ -2470,12 +2676,14 @@ class TreatmentActions extends StatefulWidget {
   final AnomalyRecord anomaly;
   final String role;
   final Future<void> Function() onUpdated;
+  final Future<void> Function()? onEmailSent;
 
   const TreatmentActions({
     super.key,
     required this.anomaly,
     required this.role,
     required this.onUpdated,
+    this.onEmailSent,
   });
 
   @override
@@ -2623,6 +2831,12 @@ class _TreatmentActionsState extends State<TreatmentActions> {
         isError: true,
       );
     } finally {
+      if (mounted) {
+        final onEmailSent = widget.onEmailSent;
+        if (onEmailSent != null) {
+          await onEmailSent();
+        }
+      }
       if (mounted) setState(() => _isSaving = false);
     }
   }
@@ -2940,6 +3154,22 @@ class ProfilePage extends StatelessWidget {
     required this.onLogout,
   });
 
+  Future<void> _openChangePassword(BuildContext context) async {
+    final changed = await showDialog<bool>(
+      context: context,
+      builder: (_) => const ChangePasswordDialog(),
+    );
+
+    if (changed == true && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Mot de passe modifié avec succès.'),
+          backgroundColor: Colors.green,
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final roleLabel = role == 'ADMIN'
@@ -2999,7 +3229,27 @@ class ProfilePage extends StatelessWidget {
               label: 'Authentification',
               value: 'Session sécurisée active',
             ),
-            const SizedBox(height: 28),
+            const SizedBox(height: 22),
+            SizedBox(
+              width: double.infinity,
+              height: 54,
+              child: OutlinedButton.icon(
+                onPressed: () => _openChangePassword(context),
+                icon: const Icon(Icons.lock_reset),
+                label: const Text(
+                  'CHANGER MON MOT DE PASSE',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: primaryColor,
+                  side: const BorderSide(color: primaryColor),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(13),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
             SizedBox(
               width: double.infinity,
               height: 56,
@@ -3028,6 +3278,184 @@ class ProfilePage extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class ChangePasswordDialog extends StatefulWidget {
+  const ChangePasswordDialog({super.key});
+
+  @override
+  State<ChangePasswordDialog> createState() => _ChangePasswordDialogState();
+}
+
+class _ChangePasswordDialogState extends State<ChangePasswordDialog> {
+  final _formKey = GlobalKey<FormState>();
+  final _currentPasswordController = TextEditingController();
+  final _newPasswordController = TextEditingController();
+  final _confirmPasswordController = TextEditingController();
+
+  bool _isLoading = false;
+  bool _hideCurrent = true;
+  bool _hideNew = true;
+  bool _hideConfirm = true;
+
+  @override
+  void dispose() {
+    _currentPasswordController.dispose();
+    _newPasswordController.dispose();
+    _confirmPasswordController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_isLoading) return;
+    if (!_formKey.currentState!.validate()) return;
+
+    setState(() => _isLoading = true);
+
+    try {
+      await UserApiService.changePassword(
+        currentPassword: _currentPasswordController.text,
+        newPassword: _newPasswordController.text,
+      );
+
+      if (!mounted) return;
+      Navigator.of(context).pop(true);
+    } catch (error) {
+      if (!mounted) return;
+
+      final message = error.toString().replaceFirst('Exception: ', '');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(message),
+          backgroundColor: Colors.red.shade700,
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isLoading = false);
+      }
+    }
+  }
+
+  InputDecoration _passwordDecoration({
+    required String label,
+    required bool hidden,
+    required VoidCallback onToggle,
+  }) {
+    return InputDecoration(
+      labelText: label,
+      prefixIcon: const Icon(Icons.lock_outline),
+      suffixIcon: IconButton(
+        onPressed: onToggle,
+        icon: Icon(
+          hidden ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+        ),
+      ),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(12),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Row(
+        children: [
+          Icon(Icons.lock_reset, color: primaryColor),
+          SizedBox(width: 10),
+          Expanded(child: Text('Changer le mot de passe')),
+        ],
+      ),
+      content: SingleChildScrollView(
+        child: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text(
+                'Saisissez votre mot de passe actuel, puis choisissez un nouveau mot de passe.',
+                style: TextStyle(color: Colors.blueGrey, fontSize: 13),
+              ),
+              const SizedBox(height: 18),
+              TextFormField(
+                controller: _currentPasswordController,
+                obscureText: _hideCurrent,
+                decoration: _passwordDecoration(
+                  label: 'Mot de passe actuel',
+                  hidden: _hideCurrent,
+                  onToggle: () => setState(() => _hideCurrent = !_hideCurrent),
+                ),
+                validator: (value) {
+                  if (value == null || value.isEmpty) {
+                    return 'Saisissez votre mot de passe actuel.';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 14),
+              TextFormField(
+                controller: _newPasswordController,
+                obscureText: _hideNew,
+                decoration: _passwordDecoration(
+                  label: 'Nouveau mot de passe',
+                  hidden: _hideNew,
+                  onToggle: () => setState(() => _hideNew = !_hideNew),
+                ),
+                validator: (value) {
+                  if (value == null || value.length < 12) {
+                    return 'Minimum 12 caractères.';
+                  }
+                  if (value == _currentPasswordController.text) {
+                    return 'Le nouveau mot de passe doit être différent.';
+                  }
+                  return null;
+                },
+              ),
+              const SizedBox(height: 14),
+              TextFormField(
+                controller: _confirmPasswordController,
+                obscureText: _hideConfirm,
+                decoration: _passwordDecoration(
+                  label: 'Confirmer le nouveau mot de passe',
+                  hidden: _hideConfirm,
+                  onToggle: () => setState(() => _hideConfirm = !_hideConfirm),
+                ),
+                validator: (value) {
+                  if (value == null || value.isEmpty) {
+                    return 'Confirmez le nouveau mot de passe.';
+                  }
+                  if (value != _newPasswordController.text) {
+                    return 'Les deux mots de passe ne correspondent pas.';
+                  }
+                  return null;
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _isLoading ? null : () => Navigator.of(context).pop(false),
+          child: const Text('ANNULER'),
+        ),
+        FilledButton(
+          onPressed: _isLoading ? null : _submit,
+          child: _isLoading
+              ? const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
+              : const Text('ENREGISTRER'),
+        ),
+      ],
     );
   }
 }
